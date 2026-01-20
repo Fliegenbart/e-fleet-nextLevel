@@ -1,0 +1,392 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// CORE MODELS
+// ============================================
+
+model Organization {
+  id           String   @id @default(cuid())
+  name         String
+  slug         String   @unique
+  logoUrl      String?
+  primaryColor String?  @default("#10B981") // Emerald-500
+
+  // White-Label Configuration
+  customDomain String?
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Relations
+  users              User[]
+  vehicles           Vehicle[]
+  onboardingInvites  OnboardingInvite[]
+
+  @@map("organizations")
+}
+
+enum Role {
+  ADMIN
+  HR
+  FLEET_MANAGER
+  DRIVER
+}
+
+model User {
+  id              String   @id @default(cuid())
+  email           String   @unique
+  password        String?
+  firstName       String
+  lastName        String
+  role            Role     @default(DRIVER)
+  personnelNumber String?
+
+  // Home Charging Info
+  homeAddress       String?
+  homeLatitude      Float?
+  homeLongitude     Float?
+  electricityTariff Float?  // EUR per kWh
+
+  organizationId  String
+  organization    Organization @relation(fields: [organizationId], references: [id])
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Relations
+  vehicles        Vehicle[]
+  onboardingInvite OnboardingInvite?
+
+  @@map("users")
+}
+
+model Vehicle {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Vehicle Info
+  make            String   // TESLA, VW, BMW, etc.
+  model           String
+  licensePlate    String?
+  vin             String?
+
+  // Enode Integration
+  enodeVehicleId  String?  @unique
+  enodeUserId     String?
+
+  // Status
+  isActive        Boolean  @default(true)
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // For organization query optimization
+  organization    Organization @relation(fields: [organizationId], references: [id])
+  organizationId  String
+
+  // Relations
+  thgQuotes       THGQuote[]
+  poolVehicle     PoolVehicle?
+  chargingEvents  ChargingEvent[]
+
+  @@map("vehicles")
+}
+
+// ============================================
+// ONBOARDING
+// ============================================
+
+enum OnboardingStatus {
+  PENDING
+  CLICKED
+  VEHICLE_CONNECTED
+  COMPLETED
+  EXPIRED
+}
+
+model OnboardingInvite {
+  id              String   @id @default(cuid())
+  organizationId  String
+  organization    Organization @relation(fields: [organizationId], references: [id])
+
+  // Driver Info (pre-filled by HR)
+  email           String
+  phone           String?
+  firstName       String
+  lastName        String
+  personnelNumber String?
+
+  // Vehicle Info (optional, pre-filled by HR)
+  vehicleMake     String?
+  vehicleModel    String?
+  licensePlate    String?
+
+  // Token & Status
+  token           String   @unique @default(cuid())
+  expiresAt       DateTime
+  status          OnboardingStatus @default(PENDING)
+
+  // Tracking
+  clickedAt       DateTime?
+  vehicleConnectedAt DateTime?
+  completedAt     DateTime?
+
+  // Result
+  userId          String?  @unique
+  user            User?    @relation(fields: [userId], references: [id])
+
+  // Metadata
+  createdAt       DateTime @default(now())
+  createdBy       String   // HR User ID who created the invite
+
+  @@index([email])
+  @@index([status])
+  @@index([organizationId])
+  @@map("onboarding_invites")
+}
+
+model OnboardingStep {
+  id          String   @id @default(cuid())
+  inviteId    String
+  step        String   // LINK_CLICKED, VEHICLE_OAUTH_START, VEHICLE_CONNECTED, ADDRESS_ENTERED, TARIFF_SELECTED
+  completedAt DateTime @default(now())
+  metadata    Json?
+
+  @@index([inviteId])
+  @@map("onboarding_steps")
+}
+
+// ============================================
+// CHARGING & REIMBURSEMENT (Future Features)
+// ============================================
+
+enum LocationType {
+  HOME
+  OFFICE
+  PUBLIC
+  UNKNOWN
+}
+
+enum ReimbursementStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPORTED
+}
+
+model ChargingEvent {
+  id                    String   @id @default(cuid())
+  vehicleId             String
+  vehicle               Vehicle  @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  // Charging Data
+  startedAt             DateTime
+  endedAt               DateTime?
+  energyKwh             Float
+  durationMinutes       Int?
+
+  // Location
+  latitude              Float?
+  longitude             Float?
+  locationType          LocationType @default(UNKNOWN)
+  locationName          String?
+
+  // Cost & Reimbursement
+  estimatedCostEur      Float?
+  reimbursementAmountEur Float?
+  reimbursementStatus   ReimbursementStatus @default(PENDING)
+
+  // Auto-detection
+  autoDetected          Boolean  @default(false)
+  confidenceScore       Float?
+  anomalyFlags          String?   // JSON string for SQLite
+
+  // Export
+  processedAt           DateTime?
+  exportBatchId         String?
+
+  createdAt             DateTime @default(now())
+
+  @@index([vehicleId])
+  @@index([startedAt])
+  @@index([reimbursementStatus])
+  @@map("charging_events")
+}
+
+model ExportBatch {
+  id              String   @id @default(cuid())
+  organizationId  String
+  createdAt       DateTime @default(now())
+  exportedAt      DateTime?
+  format          String   // DATEV_ASCII, CSV, SAGE
+  periodStart     DateTime
+  periodEnd       DateTime
+  totalAmount     Float
+  eventCount      Int
+  fileUrl         String?
+
+  @@index([organizationId])
+  @@map("export_batches")
+}
+
+model AnomalyRule {
+  id              String   @id @default(cuid())
+  organizationId  String
+  ruleType        String   // MAX_DAILY_KWH, LOCATION_RADIUS, CHARGING_SPEED
+  threshold       Float
+  action          String   // FLAG, BLOCK, NOTIFY
+  isActive        Boolean  @default(true)
+
+  @@map("anomaly_rules")
+}
+
+// ============================================
+// THG QUOTE
+// ============================================
+
+enum THGStatus {
+  PENDING
+  SUBMITTED
+  APPROVED
+  PAID
+  REJECTED
+}
+
+model THGQuote {
+  id              String    @id @default(cuid())
+  vehicleId       String
+  vehicle         Vehicle   @relation(fields: [vehicleId], references: [id])
+  
+  year            Int
+  status          THGStatus @default(PENDING)
+  
+  // Betraege
+  estimatedAmount Float?    // Geschaetzte Praemie
+  actualAmount    Float?    // Tatsaechlich ausgezahlt
+  
+  // Dokumente
+  vehicleRegistrationUrl String?  // Fahrzeugschein
+  
+  // Timestamps
+  submittedAt     DateTime?
+  approvedAt      DateTime?
+  paidAt          DateTime?
+  rejectedAt      DateTime?
+  rejectionReason String?
+  
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@unique([vehicleId, year])
+  @@index([status])
+  @@map("thg_quotes")
+}
+
+// ============================================
+// POOL VEHICLES
+// ============================================
+
+model PoolVehicle {
+  id              String    @id @default(cuid())
+  vehicleId       String    @unique
+  vehicle         Vehicle   @relation(fields: [vehicleId], references: [id])
+  
+  // Pool Config
+  name            String    // "Pool-Tesla 1"
+  location        String    // Standort/Parkplatz
+  isAvailable     Boolean   @default(true)
+  
+  // Buchungsregeln
+  minBookingHours Int       @default(1)
+  maxBookingHours Int       @default(24)
+  
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  
+  bookings        PoolBooking[]
+
+  @@map("pool_vehicles")
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  ACTIVE
+  COMPLETED
+  CANCELLED
+}
+
+model PoolBooking {
+  id              String    @id @default(cuid())
+  poolVehicleId   String
+  poolVehicle     PoolVehicle @relation(fields: [poolVehicleId], references: [id])
+  userId          String
+  
+  // Zeitraum
+  startTime       DateTime
+  endTime         DateTime
+  
+  // Status
+  status          BookingStatus @default(PENDING)
+  
+  // Nutzungsdaten
+  startMileage    Int?
+  endMileage      Int?
+  startSoC        Int?      // State of Charge bei Start
+  endSoC          Int?      // State of Charge bei Ende
+  
+  // Zweck
+  purpose         String?
+  
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([poolVehicleId, startTime])
+  @@index([userId])
+  @@map("pool_bookings")
+}
+
+// ============================================
+// GAMIFICATION
+// ============================================
+
+model UserPoints {
+  id              String    @id @default(cuid())
+  oderId          String    @unique
+  
+  totalPoints     Int       @default(0)
+  monthlyPoints   Int       @default(0)
+  
+  // Breakdown
+  chargingPoints  Int       @default(0)
+  savingsPoints   Int       @default(0)
+  ecoPoints       Int       @default(0)
+  
+  // Streaks
+  currentStreak   Int       @default(0)
+  longestStreak   Int       @default(0)
+  lastChargeDate  DateTime?
+  
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@map("user_points")
+}
+
+model UserAchievement {
+  id              String    @id @default(cuid())
+  oderId          String
+  achievementId   String
+  earnedAt        DateTime  @default(now())
+
+  @@unique([oderId, achievementId])
+  @@map("user_achievements")
+}
